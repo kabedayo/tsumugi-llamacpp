@@ -28,7 +28,7 @@
 前提：Linux、NVIDIA GPU（検証環境は Tesla V100 32GB。モデル＋KV で約14GB の VRAM を使います）、CUDA 版 llama.cpp がビルドできる環境。
 
 1. llama.cpp を b11177 相当で用意し、`patch/tsumugi_l5.patch`（13ファイル、+507行）と `patch/webui-harness.patch` を当てて CUDA でビルドします。
-2. モデルの GGUF は本リポジトリには含めていません。原典の Hugging Face リポジトリ **TrevorJS/gemma-4-12B-it-uncensored** から Q8_0 の GGUF（約12.7GB）と、mmproj（Vision 用）を各自で取得してください。再配布はしていません。
+2. モデルの GGUF は本リポジトリには含めていません。原典の Hugging Face リポジトリ **TrevorJS/gemma-4-12B-it-uncensored** から Q8_0 の GGUF（約12.7GB）と、mmproj（Vision 用）を各自で取得してください。同じファイルの無改変ミラー（Apache 2.0）を Hugging Face の **kabe0515/tsumugi-gemma4-12b-gguf**（https://huggingface.co/kabe0515/tsumugi-gemma4-12b-gguf）でも配布しています。
 3. 学習済みゲート重み `tsumugi_gates.npz`（L34 ゲート／L5 マッチャー、約4MB）は、本リポジトリの `models/tsumugi_gates.npz` に同梱しています（これがないと記憶の読み書きが動作しません）。
 4. `scripts/` の Coordinator を起動し、ブラウザで WebUI を開きます。詳しい手順と受け入れ検証結果は `docs/` を参照してください。
 
@@ -57,7 +57,7 @@
 
 - 本プロジェクトのコード：**PolyForm Noncommercial License 1.0.0**（`LICENSE`）。非商用のみ許可します。紡 0.3 RC1（Qwen 版、別リポジトリで公開済み）と同一の方針です。
 - llama.cpp 本体：MIT（上流のライセンスに従います）。本リポジトリはパッチ形式で提供します。
-- ベースモデル（TrevorJS/gemma-4-12B-it-uncensored）：原典のライセンス表示は Apache-2.0 ですが、上流の Gemma の利用条件も関係し得ます。本リポジトリではモデル重みを再配布しません。取得と利用は原典の条件に従ってください。
+- ベースモデル（TrevorJS/gemma-4-12B-it-uncensored）：原典のライセンス表示は Apache-2.0 ですが、上流の Gemma の利用条件も関係し得ます。モデル重みは本リポジトリには含めていませんが、無改変ミラーを Hugging Face の kabe0515/tsumugi-gemma4-12b-gguf（https://huggingface.co/kabe0515/tsumugi-gemma4-12b-gguf）で Apache 2.0 の条件で再配布しています。取得と利用は原典の条件に従ってください。
   - 土台モデル：Gemma 4（Google）— https://huggingface.co/google/gemma-4-12B-it （ライセンス表示：Apache-2.0）
   - 使用する GGUF の原典：https://huggingface.co/TrevorJS/gemma-4-12B-it-uncensored
 
