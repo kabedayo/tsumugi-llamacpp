@@ -1,0 +1,301 @@
+#!/bin/bash
+# TSUMUGI (llama.cpp Native C++ Pure-L5 + Standard WebUI) 1-command launcher
+# Works from any working directory!
+# Usage:
+#   ./tsumugi start [--no-browser] [--profile NAME] [--port PORT] [--llama-port PORT]
+#   ./tsumugi stop  [--profile NAME] [--port PORT] [--llama-port PORT]
+#   ./tsumugi status [--profile NAME] [--port PORT] [--llama-port PORT]
+#   ./tsumugi url   [--port PORT]
+set -euo pipefail
+
+BASE="$(cd "$(dirname "$0")" && pwd)"
+PY="${TSUMUGI_PYTHON:-python3}"
+LLAMA_BIN="${BASE}/llama.cpp/build-tsumugi/bin/llama-server"
+MODEL_GGUF="${BASE}/models/trevorjs-gemma4-12b-q8_0.gguf"
+MMPROJ_GGUF="${BASE}/models/trevorjs-gemma4-12b-mmproj-f16.gguf"
+CUDA_LIB="${TSUMUGI_CUDA_LIB:-/usr/local/cuda/lib64}"
+
+PROFILE="${TSUMUGI_LCPP_PROFILE:-Daily-04}"
+PORT="${TSUMUGI_LCPP_PORT:-18784}"
+LLAMA_PORT="${TSUMUGI_LCPP_LLAMA_PORT:-}"
+CTX_SIZE="${TSUMUGI_LCPP_CTX:-16384}"
+CUDA_DEV="${TSUMUGI_LCPP_CUDA_DEV:-0}"
+OPEN_BROWSER=1
+
+cmd="${1:-start}"
+shift || true
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --no-browser) OPEN_BROWSER=0; shift ;;
+    --profile) PROFILE="$2"; shift 2 ;;
+    --port) PORT="$2"; shift 2 ;;
+    --llama-port) LLAMA_PORT="$2"; shift 2 ;;
+    --ctx) CTX_SIZE="$2"; shift 2 ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [ -z "${LLAMA_PORT}" ]; then
+  LLAMA_PORT=$((PORT + 1))
+fi
+
+URL="http://127.0.0.1:${PORT}"
+LLAMA_URL="http://127.0.0.1:${LLAMA_PORT}"
+UNIT_LLAMA="tsumugi-lcpp-llama-${PROFILE}-${LLAMA_PORT}"
+UNIT_COORD="tsumugi-lcpp-coord-${PROFILE}-${PORT}"
+LOG_DIR="${BASE}/logs"
+LLAMA_LOG="${LOG_DIR}/llama_${PROFILE}_${LLAMA_PORT}.log"
+COORD_LOG="${LOG_DIR}/coord_${PROFILE}_${PORT}.log"
+LLAMA_PIDFILE="${LOG_DIR}/llama_${PROFILE}_${LLAMA_PORT}.pid"
+COORD_PIDFILE="${LOG_DIR}/coord_${PROFILE}_${PORT}.pid"
+
+mkdir -p "${LOG_DIR}"
+
+llama_healthy() {
+  curl -fsS -m 2 "${LLAMA_URL}/health" >/dev/null 2>&1
+}
+
+coord_healthy() {
+  curl -fsS -m 2 "${URL}/tsumugi/api/status" >/dev/null 2>&1
+}
+
+notify_desktop() {
+  local title="$1"
+  local body="$2"
+  if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v notify-send >/dev/null 2>&1; then
+    notify-send -i "${BASE}/docs/icon.svg" "${title}" "${body}" >/dev/null 2>&1 || true
+  fi
+}
+
+open_browser_if_desktop() {
+  if [ "${OPEN_BROWSER}" -eq 1 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v xdg-open >/dev/null 2>&1; then
+    setsid xdg-open "${URL}" >/dev/null 2>&1 < /dev/null &
+  fi
+}
+
+check_daily03_vram_conflict() {
+  if curl -fsS -m 1 "http://127.0.0.1:18783/health" 2>/dev/null | grep -q '"model_loaded": *true'; then
+    echo "警告: 既存の 紡 Daily-03 (port 18783, PyTorch版) がGPUにモデルをロード中です。" >&2
+    echo "同一V100(32GB)上で同時ロードするとVRAM不足になるため、先に Daily-03 を停止してください:" >&2
+    echo "  <daily03>/tsumugi-daily03 stop" >&2
+    notify_desktop "紡（llama.cpp版）を起動できません" "既存の 紡 Daily-03 がGPU使用中です。先に Daily-03 を停止してください。"
+    exit 1
+  fi
+}
+
+get_pid_by_port() {
+  local p="$1"
+  ss -tlnp 2>/dev/null | grep -E ":${p}[[:space:]]" | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -n 1 || true
+}
+
+stop_unit_and_pid() {
+  local unit="$1"
+  local pidfile="$2"
+  local port="$3"
+  local stopped=0
+
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet "${unit}" 2>/dev/null; then
+    systemctl --user stop "${unit}" >/dev/null 2>&1 || true
+    stopped=1
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user reset-failed "${unit}" >/dev/null 2>&1 || true
+  fi
+
+  local pid=""
+  if [ -f "${pidfile}" ]; then
+    pid="$(cat "${pidfile}" 2>/dev/null || true)"
+    rm -f "${pidfile}"
+  fi
+  # An old PID file must never signal a reused PID or a different profile.
+  if [ "$stopped" = 1 ] || [ -z "$pid" ] || [ "$pid" != "$(get_pid_by_port "$port")" ]; then
+    echo "$stopped"
+    return
+  fi
+  if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+    kill -TERM "${pid}" 2>/dev/null || true
+    for _ in $(seq 1 240); do
+      if ! kill -0 "${pid}" 2>/dev/null; then break; fi
+      sleep 0.25
+    done
+    if kill -0 "${pid}" 2>/dev/null; then
+      kill -KILL "${pid}" 2>/dev/null || true
+    fi
+    stopped=1
+  fi
+  echo "${stopped}"
+}
+
+case "${cmd}" in
+  start)
+    if coord_healthy && llama_healthy; then
+      LPID="$(get_pid_by_port "${LLAMA_PORT}")"
+      CPID="$(get_pid_by_port "${PORT}")"
+      echo "紡 (llama.cpp版) はすでに起動中です: ${URL} (profile=${PROFILE}, coord_pid=${CPID}, llama_pid=${LPID})"
+      open_browser_if_desktop
+      exit 0
+    fi
+
+    if [ ! -x "${LLAMA_BIN}" ]; then
+      echo "エラー: llama-server バイナリが見つかりません: ${LLAMA_BIN}" >&2
+      exit 1
+    fi
+    if [ ! -f "${MODEL_GGUF}" ] || [ ! -f "${MMPROJ_GGUF}" ]; then
+      echo "エラー: モデルファイルが見つかりません: ${MODEL_GGUF} / ${MMPROJ_GGUF}" >&2
+      exit 1
+    fi
+
+    check_daily03_vram_conflict
+
+    USE_SYSTEMD=0
+    if command -v systemd-run >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+      USE_SYSTEMD=1
+    fi
+
+    # 1. Start modified C++ llama-server
+    if ! llama_healthy; then
+      if [ "${USE_SYSTEMD}" -eq 1 ]; then
+        systemctl --user stop "${UNIT_LLAMA}" >/dev/null 2>&1 || true
+        systemctl --user reset-failed "${UNIT_LLAMA}" >/dev/null 2>&1 || true
+        systemd-run --user --unit="${UNIT_LLAMA}" --collect \
+          --setenv="CUDA_VISIBLE_DEVICES=${CUDA_DEV}" \
+          --setenv="LD_LIBRARY_PATH=${CUDA_LIB}" \
+          --property="StandardOutput=append:${LLAMA_LOG}" \
+          --property="StandardError=append:${LLAMA_LOG}" \
+          "${LLAMA_BIN}" \
+          -m "${MODEL_GGUF}" \
+          --mmproj "${MMPROJ_GGUF}" \
+          --host 127.0.0.1 \
+          --port "${LLAMA_PORT}" \
+          -ngl 99 \
+          -c "${CTX_SIZE}" \
+          -np 1 \
+          -ub 2048 \
+          --log-disable --reasoning off \
+          --alias tsumugi-gemma4 >/dev/null 2>&1
+      else
+        CUDA_VISIBLE_DEVICES="${CUDA_DEV}" LD_LIBRARY_PATH="${CUDA_LIB}" \
+        setsid nohup "${LLAMA_BIN}" \
+          -m "${MODEL_GGUF}" \
+          --mmproj "${MMPROJ_GGUF}" \
+          --host 127.0.0.1 \
+          --port "${LLAMA_PORT}" \
+          -ngl 99 \
+          -c "${CTX_SIZE}" \
+          -np 1 \
+          -ub 2048 \
+          --log-disable --reasoning off \
+          --alias tsumugi-gemma4 \
+          >> "${LLAMA_LOG}" 2>&1 < /dev/null &
+        echo "$!" > "${LLAMA_PIDFILE}"
+      fi
+
+      echo "llama-server (Gemma 4 12B Q8_0 + Vision) を起動中..."
+      notify_desktop "紡（llama.cpp版）" "モデルを読み込んで起動しています…"
+      READY=0
+      for _ in $(seq 1 180); do
+        if llama_healthy; then
+          READY=1
+          break
+        fi
+        sleep 0.5
+      done
+      if [ "${READY}" -ne 1 ]; then
+        echo "エラー: llama-server の起動がタイムアウトしました。ログ: ${LLAMA_LOG}" >&2
+        tail -n 30 "${LLAMA_LOG}" >&2 || true
+        exit 1
+      fi
+    fi
+
+    LPID="$(get_pid_by_port "${LLAMA_PORT}")"
+    [ -n "${LPID}" ] && echo "${LPID}" > "${LLAMA_PIDFILE}"
+
+    # 2. Start Pure-NumPy Coordinator + Standard WebUI Proxy (0 MiB GPU VRAM)
+    if ! coord_healthy; then
+      if [ "${USE_SYSTEMD}" -eq 1 ]; then
+        systemctl --user stop "${UNIT_COORD}" >/dev/null 2>&1 || true
+        systemctl --user reset-failed "${UNIT_COORD}" >/dev/null 2>&1 || true
+        systemd-run --user --unit="${UNIT_COORD}" --collect \
+          --setenv="CUDA_VISIBLE_DEVICES=" \
+          --setenv="TSUMUGI_IDLE_TIMEOUT_SEC=${TSUMUGI_IDLE_TIMEOUT_SEC:-900}" \
+          --property="StandardOutput=append:${COORD_LOG}" \
+          --property="StandardError=append:${COORD_LOG}" \
+          "${PY}" "${BASE}/scripts/tsumugi_coord.py" \
+          --host 127.0.0.1 \
+          --port "${PORT}" \
+          --llama-url "${LLAMA_URL}" \
+          --profile "${PROFILE}" >/dev/null 2>&1
+      else
+        CUDA_VISIBLE_DEVICES="" \
+        setsid nohup "${PY}" "${BASE}/scripts/tsumugi_coord.py" \
+          --host 127.0.0.1 \
+          --port "${PORT}" \
+          --llama-url "${LLAMA_URL}" \
+          --profile "${PROFILE}" \
+          >> "${COORD_LOG}" 2>&1 < /dev/null &
+        echo "$!" > "${COORD_PIDFILE}"
+      fi
+
+      READY=0
+      for _ in $(seq 1 60); do
+        if coord_healthy; then
+          READY=1
+          break
+        fi
+        sleep 0.25
+      done
+      if [ "${READY}" -ne 1 ]; then
+        echo "エラー: TSUMUGI coordinator の起動がタイムアウトしました。ログ: ${COORD_LOG}" >&2
+        tail -n 30 "${COORD_LOG}" >&2 || true
+        exit 1
+      fi
+    fi
+
+    CPID="$(get_pid_by_port "${PORT}")"
+    [ -n "${CPID}" ] && echo "${CPID}" > "${COORD_PIDFILE}"
+
+    echo "紡 (llama.cpp版) を起動しました: ${URL}"
+    echo "  profile=${PROFILE}  coord_pid=${CPID}  llama_pid=${LPID} (internal ${LLAMA_URL})"
+    nvidia-smi --query-gpu=index,name,memory.used,memory.total --format=csv,noheader 2>/dev/null | head -n 1 || true
+    open_browser_if_desktop
+    ;;
+
+  stop)
+    # Let the coordinator finish acknowledged turns while the worker is still available.
+    S1="$(stop_unit_and_pid "${UNIT_COORD}" "${COORD_PIDFILE}" "${PORT}")"
+    S2="$(stop_unit_and_pid "${UNIT_LLAMA}" "${LLAMA_PIDFILE}" "${LLAMA_PORT}")"
+    sleep 1
+    if [ "${S1}" = "1" ] || [ "${S2}" = "1" ]; then
+      echo "紡 (llama.cpp版) を停止しました (profile=${PROFILE}, port=${PORT}, llama_port=${LLAMA_PORT})"
+      notify_desktop "紡（llama.cpp版）" "サーバーを停止し、GPUメモリを解放しました。"
+    else
+      echo "紡 (llama.cpp版) は停止済みです (profile=${PROFILE}, port=${PORT})"
+    fi
+    nvidia-smi --query-gpu=index,name,memory.used,memory.total --format=csv,noheader 2>/dev/null | head -n 1 || true
+    ;;
+
+  status)
+    LPID="$(get_pid_by_port "${LLAMA_PORT}")"
+    CPID="$(get_pid_by_port "${PORT}")"
+    if coord_healthy && llama_healthy; then
+      echo "状態: 起動中"
+      echo "URL: ${URL}"
+      echo "coord_pid=${CPID}  llama_pid=${LPID} (internal ${LLAMA_URL})"
+      curl -fsS -m 5 "${URL}/tsumugi/api/status" | "${PY}" -m json.tool --no-ensure-ascii 2>/dev/null || curl -fsS -m 5 "${URL}/tsumugi/api/status"
+      nvidia-smi --query-gpu=index,name,memory.used,memory.total --format=csv,noheader 2>/dev/null | head -n 1 || true
+    else
+      echo "状態: 停止中 (profile=${PROFILE}, port=${PORT}, llama_port=${LLAMA_PORT})"
+      exit 1
+    fi
+    ;;
+
+  url)
+    echo "${URL}"
+    ;;
+
+  *)
+    echo "使い方: $0 {start|stop|status|url} [--no-browser] [--profile NAME] [--port PORT] [--llama-port PORT]" >&2
+    exit 2
+    ;;
+esac

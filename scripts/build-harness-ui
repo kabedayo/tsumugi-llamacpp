@@ -1,0 +1,15 @@
+#!/bin/bash
+# Build the local overlay against the checked-out standard interface in a throwaway tree.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+src="${TSUMUGI_UI_SRC:-$here/../llama.cpp/tools/ui}"
+work="${TSUMUGI_UI_STAGE:-$(mktemp -d)}"
+cp -r "$src/." "$work/"
+cd "$work"
+npm ci --no-audit --no-fund --ignore-scripts
+npm install --no-save --no-audit --no-fund --ignore-scripts fake-indexeddb@6.2.4
+patch -p1 < "$here/webui-harness.patch"
+LLAMA_BUILD_NUMBER=b11178-ts01 npm run build
+cp -r dist/. "$here/webui/"
+cp node_modules/fake-indexeddb/LICENSE "$here/webui/fake-indexeddb.LICENSE"
+find "$here/webui/_app" -type f \( -name '*.js' -o -name '*.css' \) -exec gzip -fk -6 {} +

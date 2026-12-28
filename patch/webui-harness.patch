@@ -1,0 +1,119 @@
+--- a/src/lib/services/database.service.ts
++++ b/src/lib/services/database.service.ts
+@@ -11,6 +11,7 @@
+ import type { McpServerOverride } from '$lib/types/database';
+ import type { ExportedConversation } from '$lib/types/database';
+ import { filterByLeafNodeId, findDescendantMessages, uuid } from '$lib/utils';
++import { indexedDB as ramDB, IDBKeyRange as ramRange } from 'fake-indexeddb';
+ import Dexie, { type EntityTable } from 'dexie';
+ 
+ class LlamaUiDatabase extends Dexie {
+@@ -18,7 +19,12 @@
+ 	[IDXDB_TABLES.messages]!: EntityTable<DatabaseMessage, string>;
+ 
+ 	constructor() {
+-		super(STORAGE_APP_NAME);
++		super(
++			STORAGE_APP_NAME + (window.__tsSlot || ''),
++			window.__tsHistory
++				? { indexedDB: window.indexedDB, IDBKeyRange: window.IDBKeyRange }
++				: { indexedDB: ramDB, IDBKeyRange: ramRange }
++		);
+ 
+ 		this.version(1).stores(IDXDB_STORES);
+ 	}
+--- a/src/routes/(chat)/+page.svelte
++++ b/src/routes/(chat)/+page.svelte
+@@ -3,7 +3,8 @@
+ 	import { page } from '$app/state';
+ 	import { DialogModelNotAvailable } from '$lib/components/app';
+ 	import { APP_NAME, URL_PARAMS } from '$lib/constants';
+-	import { conversationsStore, modelsStore, serverStore } from '$lib/stores';
++	import { chatStore, conversationsStore, modelsStore, serverStore } from '$lib/stores';
++	import { MessageRole } from '$lib/enums';
+ 	import { onMount } from 'svelte';
+ 
+ 	let qParam = $derived(page.url.searchParams.get(URL_PARAMS.QUERY));
+@@ -85,6 +86,22 @@
+ 		}
+ 
+ 		await modelsStore.ensureFirstModelSelected();
++		if (qParam === null && !conversationsStore.activeConversation) {
++			window.dispatchEvent(
++				new CustomEvent('ts-empty', {
++					detail: async (line, valid) => {
++						if (!valid() || conversationsStore.activeConversation || chatStore.isLoading) return;
++						const id = await conversationsStore.createConversation('紡からのひとこと');
++						if (
++							conversationsStore.activeConversation?.id !== id ||
++							conversationsStore.activeMessages.length
++						)
++							return;
++						await chatStore.addMessage(MessageRole.ASSISTANT, line);
++					}
++				})
++			);
++		}
+ 	});
+ </script>
+ 
+--- a/src/lib/stores/chat/index.svelte.ts
++++ b/src/lib/stores/chat/index.svelte.ts
+@@ -700,6 +700,19 @@
+ 			const assistantMessage = await this.createAssistantMessage(userMessage.id);
+ 
+ 			conversationsStore.addMessageToActive(assistantMessage);
++			window.dispatchEvent(
++				new CustomEvent('ts-turn', {
++					detail: {
++						id: assistantMessage.id,
++						convId: currentConv.id,
++						userId: userMessage.id,
++						times: conversationsStore.activeMessages
++							.slice(0, -1)
++							.filter((m) => m.role !== MessageRole.SYSTEM)
++							.map((m) => m.timestamp)
++					}
++				})
++			);
+ 			await this.streamChatCompletion(
+ 				conversationsStore.activeMessages.slice(0, -1),
+ 				assistantMessage,
+@@ -985,6 +998,18 @@
+ 				if (conversationsStore.activeConversation?.id === convId) {
+ 					conversationsStore.updateMessageAtIndex(idx, uiUpdate);
+ 					await conversationsStore.updateCurrentNode(currentMessageId);
++					if (!toolCalls?.length && idx >= 0 && currentMessageId === assistantMessage.id) {
++						requestAnimationFrame(() => {
++							if (
++								!document.hidden &&
++								conversationsStore.activeConversation?.id === convId &&
++								conversationsStore.activeMessages.some(
++									(m) => m.id === currentMessageId && m.content === content
++								)
++							)
++								window.dispatchEvent(new CustomEvent('ts-shown', { detail: assistantMessage }));
++						});
++					}
+ 				} else {
+ 					await DatabaseService.updateCurrentNode(convId, currentMessageId);
+ 				}
+@@ -1197,6 +1222,18 @@
+ 					await conversationsStore.updateCurrentNode(currentMessageId);
+ 					cleanupStreamingState();
+ 
++					if (!toolCalls?.length && idx >= 0 && currentMessageId === assistantMessage.id) {
++						requestAnimationFrame(() => {
++							if (
++								!document.hidden &&
++								conversationsStore.activeConversation?.id === convId &&
++								conversationsStore.activeMessages.some(
++									(m) => m.id === currentMessageId && m.content === content
++								)
++							)
++								window.dispatchEvent(new CustomEvent('ts-shown', { detail: assistantMessage }));
++						});
++					}
+ 					if (onComplete) await onComplete(content);
+ 
+ 					if (serverStore.isRouterMode) modelsStore.fetchRouterModels().catch(console.error);

@@ -1,0 +1,765 @@
+diff --git a/include/llama.h b/include/llama.h
+index 1805ed055..ad307e28c 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1160,6 +1160,27 @@ extern "C" {
+     // otherwise: float[n_embd] (1-dimensional)
+     LLAMA_API float * llama_get_embeddings_seq(struct llama_context * ctx, llama_seq_id seq_id);
+ 
++    // TSUMUGI: layer-input extraction (already implemented in llama-context.cpp) & in-graph Layer-5 splice API
++    LLAMA_API void    llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
++    LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
++
++    struct llama_tsumugi_splice_span {
++        int32_t       pos_start;
++        int32_t       n_tokens;
++        const float * data; // row-major [n_tokens, n_embd]
++    };
++
++    LLAMA_API void llama_tsumugi_set_splice(
++            struct llama_context * ctx,
++            int32_t layer_idx,
++            llama_seq_id seq_id,
++            const struct llama_tsumugi_splice_span * spans,
++            size_t n_spans);
++
++    LLAMA_API void llama_tsumugi_clear_splice(
++            struct llama_context * ctx,
++            llama_seq_id seq_id);
++
+     //
+     // backend sampling API [EXPERIMENTAL]
+     // note: use only if the llama_context was created with at least one llama_sampler_seq_config
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index da9c558d2..327a1ea61 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1247,6 +1247,41 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
+     cparams.nextn_layer_offset = offset;
+ }
+ 
++void llama_context::set_tsumugi_splice(int32_t layer_idx, llama_seq_id seq_id, const llama_tsumugi_splice_span * spans, size_t n_spans) {
++    const int64_t n_embd = model.hparams.n_embd;
++    const int32_t prev_layer = cparams.tsumugi_splice_layer;
++    if (spans == nullptr || n_spans == 0 || layer_idx < 0) {
++        tsumugi_state.by_seq.erase(seq_id);
++    } else {
++        std::vector<llm_tsumugi_span> vec;
++        vec.reserve(n_spans);
++        for (size_t i = 0; i < n_spans; ++i) {
++            llm_tsumugi_span sp;
++            sp.pos_start = spans[i].pos_start;
++            sp.n_tokens  = spans[i].n_tokens;
++            const size_t n_floats = (size_t) sp.n_tokens * (size_t) n_embd;
++            sp.data.assign(spans[i].data, spans[i].data + n_floats);
++            vec.push_back(std::move(sp));
++        }
++        tsumugi_state.by_seq[seq_id] = std::move(vec);
++    }
++    cparams.tsumugi_splice_layer = tsumugi_state.by_seq.empty() ? -1 : layer_idx;
++    if (cparams.tsumugi_splice_layer != prev_layer) {
++        sched_need_reserve = true;
++    }
++}
++
++void llama_context::clear_tsumugi_splice(llama_seq_id seq_id) {
++    const int32_t prev_layer = cparams.tsumugi_splice_layer;
++    tsumugi_state.by_seq.erase(seq_id);
++    if (tsumugi_state.by_seq.empty()) {
++        cparams.tsumugi_splice_layer = -1;
++    }
++    if (cparams.tsumugi_splice_layer != prev_layer) {
++        sched_need_reserve = true;
++    }
++}
++
+ void llama_context::set_causal_attn(bool value) {
+     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+ 
+@@ -2555,6 +2590,7 @@ llm_graph_params llama_context::graph_params(
+         /*.loras       =*/ loras.get(),
+         /*.mctx        =*/ mctx,
+         /*.cross       =*/ &cross,
++        /*.tsumugi     =*/ &tsumugi_state,
+         /*.samplers    =*/ sampling.samplers,
+         /*.n_outputs   =*/ n_outputs,
+         /*.cb          =*/ graph_get_cb(),
+@@ -4005,6 +4041,21 @@ float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {
+     return ctx->get_embeddings_layer_inp(lid);
+ }
+ 
++void llama_tsumugi_set_splice(
++        struct llama_context * ctx,
++        int32_t layer_idx,
++        llama_seq_id seq_id,
++        const struct llama_tsumugi_splice_span * spans,
++        size_t n_spans) {
++    ctx->set_tsumugi_splice(layer_idx, seq_id, spans, n_spans);
++}
++
++void llama_tsumugi_clear_splice(
++        struct llama_context * ctx,
++        llama_seq_id seq_id) {
++    ctx->clear_tsumugi_splice(seq_id);
++}
++
+ bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler * smpl) {
+     return ctx->set_sampler(seq_id, smpl);
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index b403b099b..05963361d 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -117,6 +117,9 @@ struct llama_context {
+     void set_embeddings_nextn(bool value, bool masked);
+     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+     void set_nextn_layer_offset(int32_t offset);
++
++    void set_tsumugi_splice(int32_t layer_idx, llama_seq_id seq_id, const llama_tsumugi_splice_span * spans, size_t n_spans);
++    void clear_tsumugi_splice(llama_seq_id seq_id);
+     void set_causal_attn(bool value);
+     void set_warmup(bool value);
+ 
+@@ -311,6 +314,9 @@ private:
+     // populated when cparams.output_layer_inp[il] is true
+     std::vector<buffer_view<float>> embd_layer_inp;
+ 
++    // TSUMUGI in-graph Pure-L5 splice state (owned per seq_id)
++    llm_tsumugi_state tsumugi_state;
++
+     struct sampling_info {
+         // !samplers.empty() to check if any samplers are active
+         std::map<llama_seq_id, llama_sampler *> samplers;
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index b592de18c..836535cbd 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -20,6 +20,7 @@ struct llama_cparams {
+     int32_t  n_threads_batch; // number of threads to use for batch processing
+ 
+     int32_t  nextn_layer_offset = 0;
++    int32_t  tsumugi_splice_layer = -1;
+ 
+     float rope_freq_base;
+     float rope_freq_scale;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 07ca49ad0..3bcc89740 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1489,6 +1489,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
+     loras            (params.loras),
+     mctx             (params.mctx),
+     cross            (params.cross),
++    tsumugi          (params.tsumugi),
+     samplers         (params.samplers),
+     cb_func          (params.cb),
+     res              (params.res),
+@@ -2462,6 +2463,57 @@ ggml_tensor * llm_graph_context::build_inp_pos() const {
+     return cur;
+ }
+ 
++void llm_graph_input_tsumugi::set_input(const llama_ubatch * ubatch) {
++    GGML_ASSERT(keep != nullptr && data != nullptr);
++    const int64_t n_tok = ubatch->n_tokens;
++    std::vector<float> h_keep(n_tok, 1.0f);
++    std::vector<float> h_data((size_t) n_tok * n_embd, 0.0f);
++
++    // Strictly splice text-token ubatches only (never touch image/audio embd ubatches!)
++    if (state != nullptr && !state->by_seq.empty() && ubatch->token != nullptr && ubatch->pos != nullptr && ubatch->seq_id != nullptr) {
++        for (int64_t j = 0; j < n_tok; ++j) {
++            const llama_seq_id sid = ubatch->seq_id[j][0];
++            auto it = state->by_seq.find(sid);
++            if (it == state->by_seq.end()) {
++                continue;
++            }
++            const llama_pos p = ubatch->pos[j];
++            for (const auto & sp : it->second) {
++                if (p >= sp.pos_start && p < sp.pos_start + sp.n_tokens) {
++                    const int64_t off = p - sp.pos_start;
++                    h_keep[j] = 0.0f;
++                    std::memcpy(
++                        h_data.data() + (size_t) j * n_embd,
++                        sp.data.data() + (size_t) off * n_embd,
++                        (size_t) n_embd * sizeof(float));
++                    break;
++                }
++            }
++        }
++    }
++
++    ggml_backend_tensor_set(keep, h_keep.data(), 0, h_keep.size() * sizeof(float));
++    ggml_backend_tensor_set(data, h_data.data(), 0, h_data.size() * sizeof(float));
++}
++
++bool llm_graph_input_tsumugi::can_reuse(const llm_graph_params & params) {
++    return params.ubatch.n_tokens == keep->ne[1] && params.tsumugi == state;
++}
++
++llm_graph_input_tsumugi * llm_graph_context::build_inp_tsumugi() const {
++    if (cparams.tsumugi_splice_layer < 0 || tsumugi == nullptr) {
++        return nullptr;
++    }
++    auto inp = std::make_unique<llm_graph_input_tsumugi>(n_embd, tsumugi);
++    inp->keep = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tokens);
++    inp->data = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
++    ggml_set_input(inp->keep);
++    ggml_set_input(inp->data);
++    cb(inp->keep, "tsumugi_keep", -1);
++    cb(inp->data, "tsumugi_data", -1);
++    return (llm_graph_input_tsumugi *) res->add_input(std::move(inp));
++}
++
+ ggml_tensor * llm_graph_context::build_inp_attn_scale() const {
+     auto inp = std::make_unique<llm_graph_input_attn_temp>(hparams.n_attn_temp_floor_scale, hparams.f_attn_temp_scale, hparams.f_attn_temp_offset);
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index cc4110639..20f9f15d8 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -156,6 +156,32 @@ public:
+     const int64_t n_embd = 0;
+ };
+ 
++struct llm_tsumugi_span {
++    int32_t            pos_start = 0;
++    int32_t            n_tokens  = 0;
++    std::vector<float> data; // [n_tokens * n_embd]
++};
++
++struct llm_tsumugi_state {
++    std::map<llama_seq_id, std::vector<llm_tsumugi_span>> by_seq;
++};
++
++class llm_graph_input_tsumugi : public llm_graph_input_i {
++public:
++    llm_graph_input_tsumugi(int64_t n_embd, const llm_tsumugi_state * state)
++        : n_embd(n_embd), state(state) {}
++    virtual ~llm_graph_input_tsumugi() = default;
++
++    void set_input(const llama_ubatch * ubatch) override;
++    bool can_reuse(const llm_graph_params & params) override;
++
++    ggml_tensor * keep = nullptr; // F32 [1, n_tokens]
++    ggml_tensor * data = nullptr; // F32 [n_embd, n_tokens]
++
++    const int64_t             n_embd = 0;
++    const llm_tsumugi_state * state  = nullptr;
++};
++
+ class llm_graph_input_pos : public llm_graph_input_i {
+ public:
+     llm_graph_input_pos(uint32_t n_pos_per_embd) : n_pos_per_embd(n_pos_per_embd) {}
+@@ -786,6 +812,7 @@ struct llm_graph_params {
+     const llama_adapter_loras    * loras;
+     const llama_memory_context_i * mctx;
+     const llama_cross            * cross;
++    const llm_tsumugi_state      * tsumugi = nullptr;
+ 
+     std::map<llama_seq_id, llama_sampler *> samplers;
+ 
+@@ -870,6 +897,9 @@ struct llm_graph_params {
+         if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset) {
+             return false;
+         }
++        if (cparams.tsumugi_splice_layer != other.cparams.tsumugi_splice_layer) {
++            return false;
++        }
+ 
+         return
+             cparams.embeddings              == other.cparams.embeddings              &&
+@@ -1026,6 +1056,7 @@ struct llm_graph_context {
+     const llama_adapter_loras    * loras;
+     const llama_memory_context_i * mctx;
+     const llama_cross            * cross;
++    const llm_tsumugi_state      * tsumugi;
+ 
+     std::map<llama_seq_id, llama_sampler *> samplers;
+ 
+@@ -1163,6 +1194,7 @@ struct llm_graph_context {
+ 
+     ggml_tensor * build_inp_embd(ggml_tensor * tok_embd) const;
+     ggml_tensor * build_inp_pos() const;
++    llm_graph_input_tsumugi * build_inp_tsumugi() const;
+     ggml_tensor * build_inp_attn_scale() const;
+     ggml_tensor * build_inp_out_ids() const;
+     ggml_tensor * build_inp_mean() const;
+diff --git a/src/models/gemma4.cpp b/src/models/gemma4.cpp
+index 67de74c54..7f12c3c33 100644
+--- a/src/models/gemma4.cpp
++++ b/src/models/gemma4.cpp
+@@ -167,6 +167,9 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
+     // inp_pos - contains the positions
+     ggml_tensor * inp_pos = build_inp_pos();
+ 
++    // TSUMUGI in-graph Pure-L5 splice input (nullptr when inactive -> zero overhead)
++    auto * inp_tsumugi = build_inp_tsumugi();
++
+     // TODO: is causal == true correct? might need some changes
+     auto * inp_attn = build_attn_inp_kv_iswa();
+ 
+@@ -397,6 +400,11 @@ llama_model_gemma4::graph::graph(const llama_model & model, const llm_graph_para
+         cur = build_cvec(cur, il);
+         cb(cur, "l_out", il);
+ 
++        if (il == cparams.tsumugi_splice_layer && inp_tsumugi != nullptr) {
++            cur = ggml_add(ctx0, ggml_mul(ctx0, cur, inp_tsumugi->keep), inp_tsumugi->data);
++            cb(cur, "tsumugi_l5_splice", il);
++        }
++
+         // input for next layer
+         inpL = cur;
+     }
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 2ff790a5d..2c35efe75 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -377,6 +377,82 @@ private:
+ 
+ } // namespace
+ 
++raw_buffer tsumugi_base64_decode(const std::string & s) {
++    return base64_decode(s);
++}
++
++std::string tsumugi_base64_encode(const uint8_t * data, size_t len) {
++    std::string out;
++    out.reserve(((len + 2) / 3) * 4);
++    size_t i = 0;
++    while (i < len) {
++        uint32_t a = data[i++];
++        uint32_t b = (i < len) ? data[i++] : 0;
++        uint32_t c = (i < len) ? data[i++] : 0;
++        uint32_t triple = (a << 16) | (b << 8) | c;
++        out.push_back(base64_chars[(triple >> 18) & 0x3F]);
++        out.push_back(base64_chars[(triple >> 12) & 0x3F]);
++        out.push_back(base64_chars[(triple >> 6)  & 0x3F]);
++        out.push_back(base64_chars[triple         & 0x3F]);
++    }
++    const size_t mod = len % 3;
++    if (mod == 1) {
++        out[out.size() - 1] = '=';
++        out[out.size() - 2] = '=';
++    } else if (mod == 2) {
++        out[out.size() - 1] = '=';
++    }
++    return out;
++}
++
++int32_t server_tokens::apply_tsumugi_marker(const llama_vocab * vocab, const std::string & marker, int32_t n_tokens, llama_token ph_tok) {
++    if (marker.empty() || n_tokens <= 0) {
++        return -1;
++    }
++    const std::string variants[3] = { marker, " " + marker, "\t" + marker };
++    llama_tokens matched_toks;
++    size_t found_idx = std::string::npos;
++    for (int v = 0; v < 3 && found_idx == std::string::npos; ++v) {
++        llama_tokens cand = common_tokenize(vocab, variants[v], false, false);
++        if (cand.empty() || cand.size() > tokens.size()) {
++            continue;
++        }
++        for (size_t i = 0; i + cand.size() <= tokens.size(); ++i) {
++            bool ok = true;
++            for (size_t j = 0; j < cand.size(); ++j) {
++                if (tokens[i + j] != cand[j]) {
++                    ok = false;
++                    break;
++                }
++            }
++            if (ok) {
++                found_idx = i;
++                matched_toks = std::move(cand);
++                break;
++            }
++        }
++    }
++    if (found_idx == std::string::npos) {
++        return -1;
++    }
++    const int32_t pos_start = (int32_t) pos_next((int64_t) found_idx);
++    const int64_t delta = (int64_t) n_tokens - (int64_t) matched_toks.size();
++
++    llama_tokens replacement((size_t) n_tokens, ph_tok);
++    tokens.erase(tokens.begin() + found_idx, tokens.begin() + found_idx + matched_toks.size());
++    tokens.insert(tokens.begin() + found_idx, replacement.begin(), replacement.end());
++
++    if (has_mtmd && delta != 0 && !map_idx_to_media.empty()) {
++        std::map<size_t, mtmd::input_chunk_ptr> shifted;
++        for (auto & kv : map_idx_to_media) {
++            size_t new_k = (kv.first > found_idx) ? (size_t) ((int64_t) kv.first + delta) : kv.first;
++            shifted.emplace(new_k, std::move(kv.second));
++        }
++        map_idx_to_media = std::move(shifted);
++    }
++    return pos_start;
++}
++
+ server_tokens::server_tokens(mtmd::input_chunks & mtmd_chunks, bool has_mtmd) : has_mtmd(has_mtmd) {
+     for (size_t i = 0; i < mtmd_chunks.size(); ++i) {
+         push_back(mtmd_chunks[i]);
+@@ -1385,6 +1461,11 @@ json oaicompat_chat_params_parse(
+ 
+     llama_params["message_delimiters"] = chat_params.message_delimiters.to_json();
+ 
++    if (body.contains("tsumugi_splices") && body.at("tsumugi_splices").is_array()) {
++        llama_params["tsumugi_splices"] = body.at("tsumugi_splices");
++        llama_params["cache_prompt"]    = false;
++    }
++
+     // Reasoning budget: pass parameters through to sampling layer
+     {
+         int reasoning_budget = json_value(body, "reasoning_budget_tokens",
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index 9894f5f06..eade87642 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -240,8 +240,14 @@ public:
+     bool validate(const struct llama_context * ctx) const;
+ 
+     server_tokens clone() const;
++
++    // TSUMUGI: replace marker subsequence with n_tokens placeholder tokens and return exact post-mtmd pos_start (-1 if not found)
++    int32_t apply_tsumugi_marker(const llama_vocab * vocab, const std::string & marker, int32_t n_tokens, llama_token ph_tok);
+ };
+ 
++std::string tsumugi_base64_encode(const uint8_t * data, size_t len);
++raw_buffer  tsumugi_base64_decode(const std::string & s);
++
+ 
+ //
+ // tokenizer and input processing utils
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index e95fb63ab..5e0b0eda8 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -402,10 +402,15 @@ struct server_slot {
+         // clear alora start
+         alora_invocation_start = -1;
+ 
++        // clear TSUMUGI splice hooks on this slot
++        llama_tsumugi_clear_splice(ctx_tgt, id);
++
+         // clear multimodal state
+         mbatch.reset();
+     }
+ 
++    bool had_tsumugi = false;
++
+     void init_sampler() const {
+         common_sampler_reset(smpl.get());
+ 
+@@ -1775,6 +1780,25 @@ private:
+             return false;
+         }
+ 
++        // TSUMUGI: isolate KV cache and attach/clear in-graph Layer-5 splice spans for this slot
++        if (slot.had_tsumugi || !task.tsumugi_spans.empty()) {
++            slot.prompt_clear();
++            llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, -1, -1);
++        }
++        if (!task.tsumugi_spans.empty()) {
++            std::vector<llama_tsumugi_splice_span> raw_spans;
++            raw_spans.reserve(task.tsumugi_spans.size());
++            for (const auto & sp : task.tsumugi_spans) {
++                raw_spans.push_back({sp.pos_start, sp.n_tokens, sp.data.data()});
++            }
++            llama_tsumugi_set_splice(ctx_tgt, 5, slot.id, raw_spans.data(), raw_spans.size());
++            slot.had_tsumugi = true;
++            SLT_DBG(slot, "TSUMUGI Layer-5 splice attached (%zu spans)\n", raw_spans.size());
++        } else {
++            llama_tsumugi_clear_splice(ctx_tgt, slot.id);
++            slot.had_tsumugi = false;
++        }
++
+         SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
+ 
+         // initialize samplers
+@@ -2720,6 +2744,98 @@ private:
+                     params_base.lora_adapters = new_loras;
+                     auto res = std::make_unique<server_task_result_apply_lora>();
+                     res->id = task.id;
++                    queue_results.send(std::move(res));
++                } break;
++            case SERVER_TASK_TYPE_TSUMUGI_ENCODE:
++                {
++                    // Defer if any slot is currently active so GPU execution is strictly serialized
++                    bool any_busy = false;
++                    for (const auto & s : slots) {
++                        if (s.is_processing()) {
++                            any_busy = true;
++                            break;
++                        }
++                    }
++                    if (any_busy) {
++                        queue_tasks.defer(std::move(task));
++                        break;
++                    }
++                    if (task.tsumugi_encode_tokens.empty()) {
++                        send_error(task, "empty encode tokens", ERROR_TYPE_INVALID_REQUEST);
++                        break;
++                    }
++
++                    auto & slot0 = slots[0];
++                    slot0.prompt_clear();
++                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot0.id, -1, -1);
++                    llama_tsumugi_clear_splice(ctx_tgt, slot0.id);
++                    slot0.had_tsumugi = false;
++
++                    const int32_t T = (int32_t) task.tsumugi_encode_tokens.size();
++                    const int32_t n_embd = llama_model_n_embd(model_tgt);
++
++                    llama_set_embeddings_layer_inp(ctx_tgt, 6, true);
++                    if (task.tsumugi_need_l34) {
++                        llama_set_embeddings_layer_inp(ctx_tgt, 35, true);
++                    }
++
++                    llama_batch enc_batch = llama_batch_init(T, 0, 1);
++                    enc_batch.n_tokens = T;
++                    for (int32_t i = 0; i < T; ++i) {
++                        enc_batch.token[i]     = task.tsumugi_encode_tokens[i];
++                        enc_batch.pos[i]       = i;
++                        enc_batch.n_seq_id[i]  = 1;
++                        enc_batch.seq_id[i][0] = slot0.id;
++                        enc_batch.logits[i]    = (i == T - 1) ? 1 : 0;
++                    }
++
++                    const int ret = llama_decode(ctx_tgt, enc_batch);
++                    llama_batch_free(enc_batch);
++
++                    if (ret != 0) {
++                        llama_set_embeddings_layer_inp(ctx_tgt, 6, false);
++                        if (task.tsumugi_need_l34) {
++                            llama_set_embeddings_layer_inp(ctx_tgt, 35, false);
++                        }
++                        llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot0.id, -1, -1);
++                        send_error(task, "TSUMUGI encode llama_decode failed", ERROR_TYPE_SERVER);
++                        break;
++                    }
++
++                    const float * l5_ptr = llama_get_embeddings_layer_inp(ctx_tgt, 6);
++                    std::vector<ggml_fp16_t> l5_fp16((size_t) T * (size_t) n_embd);
++                    for (size_t k = 0; k < l5_fp16.size(); ++k) {
++                        l5_fp16[k] = ggml_fp32_to_fp16(l5_ptr[k]);
++                    }
++
++                    auto res = std::make_unique<server_task_result_tsumugi_encode>();
++                    res->id          = task.id;
++                    res->n_tokens    = T;
++                    res->n_embd      = n_embd;
++                    res->b64_l5_fp16 = tsumugi_base64_encode(
++                        reinterpret_cast<const uint8_t *>(l5_fp16.data()),
++                        l5_fp16.size() * sizeof(ggml_fp16_t));
++
++                    if (task.tsumugi_need_l34) {
++                        const float * l34_ptr = llama_get_embeddings_layer_inp(ctx_tgt, 35);
++                        res->l34_mean_last.assign((size_t) n_embd * 2, 0.0f);
++                        for (int32_t t = 0; t < T; ++t) {
++                            const float * row = l34_ptr + (size_t) t * (size_t) n_embd;
++                            for (int32_t d = 0; d < n_embd; ++d) {
++                                res->l34_mean_last[d] += row[d];
++                            }
++                        }
++                        const float inv_T = 1.0f / (float) T;
++                        const float * last_row = l34_ptr + (size_t) (T - 1) * (size_t) n_embd;
++                        for (int32_t d = 0; d < n_embd; ++d) {
++                            res->l34_mean_last[d] *= inv_T;
++                            res->l34_mean_last[n_embd + d] = last_row[d];
++                        }
++                        llama_set_embeddings_layer_inp(ctx_tgt, 35, false);
++                    }
++                    llama_set_embeddings_layer_inp(ctx_tgt, 6, false);
++                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot0.id, -1, -1);
++
+                     queue_results.send(std::move(res));
+                 } break;
+         }
+@@ -4318,6 +4434,46 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+                     meta->logit_bias_eog,
+                     data);
+ 
++            // TSUMUGI: decode Pure-L5 fp16 splice spans & expand placeholder markers on server_tokens
++            if (data.contains("tsumugi_splices") && data.at("tsumugi_splices").is_array() && !data.at("tsumugi_splices").empty()) {
++                const int32_t n_embd = llama_model_n_embd(ctx_server.model_tgt);
++                auto ph_toks = common_tokenize(ctx_server.vocab, "・", false, false);
++                const llama_token ph_tok = ph_toks.empty() ? llama_vocab_bos(ctx_server.vocab) : ph_toks[0];
++                for (const auto & item : data.at("tsumugi_splices")) {
++                    const std::string marker = item.at("marker").get<std::string>();
++                    const int32_t n_tok = item.at("n_tokens").get<int32_t>();
++                    const std::string b64 = item.at("b64_fp16").get<std::string>();
++                    raw_buffer raw = tsumugi_base64_decode(b64);
++                    const size_t expected_bytes = (size_t) n_tok * (size_t) n_embd * sizeof(ggml_fp16_t);
++                    if (raw.size() != expected_bytes) {
++                        throw std::runtime_error("tsumugi_splices byte size mismatch");
++                    }
++                    const int64_t before_pos_next = task.tokens.pos_next();
++                    const int32_t pos_start = task.tokens.apply_tsumugi_marker(ctx_server.vocab, marker, n_tok, ph_tok);
++                    if (pos_start < 0) {
++                        throw std::runtime_error("tsumugi_splices marker not found in prompt tokens: " + marker);
++                    }
++                    const int32_t pos_delta = (int32_t) (task.tokens.pos_next() - before_pos_next);
++                    if (pos_delta != 0) {
++                        for (auto & prev_sp : task.tsumugi_spans) {
++                            if (prev_sp.pos_start > pos_start) {
++                                prev_sp.pos_start += pos_delta;
++                            }
++                        }
++                    }
++                    server_task::tsumugi_splice_spec sp;
++                    sp.pos_start = pos_start;
++                    sp.n_tokens  = n_tok;
++                    sp.data.resize((size_t) n_tok * (size_t) n_embd);
++                    const auto * f16 = reinterpret_cast<const ggml_fp16_t *>(raw.data());
++                    for (size_t k = 0; k < sp.data.size(); ++k) {
++                        sp.data[k] = ggml_fp16_to_fp32(f16[k]);
++                    }
++                    task.tsumugi_spans.push_back(std::move(sp));
++                }
++                task.params.cache_prompt = false;
++            }
++
+             task.params.message_spans = task.tokens.find_message_spans(delimiters);
+ 
+             task.id_slot = json_value(data, "id_slot", -1);
+@@ -5285,6 +5441,63 @@ void server_routes::init_routes() {
+         res->ok(result->to_json());
+         return res;
+     };
++
++    this->post_tsumugi_encode = [this](const server_http_req & req) {
++        auto res = create_response();
++        const json body = json::parse(req.body);
++        const std::string text = body.at("text").get<std::string>();
++        const std::string mode = json_value(body, "mode", std::string("write"));
++        const int32_t max_len  = json_value(body, "max_len", 64);
++        const bool need_l34    = json_value(body, "need_l34", false);
++
++        llama_tokens toks;
++        if (mode == "query") {
++            common_chat_templates_inputs inputs;
++            common_chat_msg msg;
++            msg.role = "user";
++            msg.content = text;
++            inputs.messages.push_back(msg);
++            inputs.use_jinja = params.use_jinja;
++            inputs.add_generation_prompt = true;
++            inputs.enable_thinking = false;
++            auto cp = common_chat_templates_apply(ctx_server.chat_params.tmpls.get(), inputs);
++            toks = common_tokenize(ctx_server.vocab, cp.prompt, true, true);
++            if ((int32_t) toks.size() > 512) {
++                toks.resize(512);
++            }
++        } else {
++            toks = common_tokenize(ctx_server.vocab, text, false, false);
++            if (max_len > 0 && (int32_t) toks.size() > max_len) {
++                toks.resize(max_len);
++            }
++        }
++        if (toks.empty()) {
++            res->error(format_error_response("empty tokenized input", ERROR_TYPE_INVALID_REQUEST));
++            return res;
++        }
++
++        auto & rd = res->rd;
++        {
++            server_task task(SERVER_TASK_TYPE_TSUMUGI_ENCODE);
++            task.id = rd.get_new_id();
++            task.tsumugi_encode_tokens = std::move(toks);
++            task.tsumugi_need_l34      = need_l34;
++            rd.post_task(std::move(task));
++        }
++
++        auto result = rd.next(req.should_stop);
++        if (!result) {
++            GGML_ASSERT(req.should_stop());
++            return res;
++        }
++        if (result->is_error()) {
++            res->error(result->to_json());
++            return res;
++        }
++        GGML_ASSERT(dynamic_cast<server_task_result_tsumugi_encode *>(result.get()) != nullptr);
++        res->ok(result->to_json());
++        return res;
++    };
+ }
+ 
+ std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const server_http_req & req, int id_slot) {
+diff --git a/tools/server/server-context.h b/tools/server/server-context.h
+index 7265ccad1..06a29eb25 100644
+--- a/tools/server/server-context.h
++++ b/tools/server/server-context.h
+@@ -154,6 +154,7 @@ struct server_routes {
+     server_http_context::handler_t post_rerank;
+     server_http_context::handler_t get_lora_adapters;
+     server_http_context::handler_t post_lora_adapters;
++    server_http_context::handler_t post_tsumugi_encode;
+ 
+     // to be used in router mode
+     json get_model_info() const;
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 9c99143f8..f4bb897f9 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -27,6 +27,7 @@ enum server_task_type {
+     SERVER_TASK_TYPE_SLOT_ERASE,
+     SERVER_TASK_TYPE_GET_LORA,
+     SERVER_TASK_TYPE_SET_LORA,
++    SERVER_TASK_TYPE_TSUMUGI_ENCODE,
+ };
+ 
+ // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
+@@ -175,6 +176,16 @@ struct server_task {
+     // used by SERVER_TASK_TYPE_SET_LORA
+     std::map<int, float> set_lora; // mapping adapter ID -> scale
+ 
++    // TSUMUGI: in-graph Pure-L5 splice spans & encode task payload
++    struct tsumugi_splice_spec {
++        int32_t            pos_start = 0;
++        int32_t            n_tokens  = 0;
++        std::vector<float> data; // [n_tokens * n_embd]
++    };
++    std::vector<tsumugi_splice_spec> tsumugi_spans;
++    llama_tokens                     tsumugi_encode_tokens;
++    bool                             tsumugi_need_l34 = false;
++
+     server_task() = default;
+ 
+     server_task(server_task_type type) : type(type) {}
+@@ -642,3 +653,26 @@ struct server_task_result_router : server_task_result {
+         return new server_task_result_router(*this);
+     }
+ };
++
++struct server_task_result_tsumugi_encode : server_task_result {
++    int32_t            n_tokens = 0;
++    int32_t            n_embd   = 0;
++    std::string        b64_l5_fp16;
++    std::vector<float> l34_mean_last;
++
++    virtual json to_json() override {
++        json res = {
++            {"n_tokens",    n_tokens},
++            {"n_embd",      n_embd},
++            {"b64_l5_fp16", b64_l5_fp16},
++        };
++        if (!l34_mean_last.empty()) {
++            res["l34_mean_last"] = l34_mean_last;
++        }
++        return res;
++    }
++
++    virtual server_task_result * clone() const override {
++        return new server_task_result_tsumugi_encode(*this);
++    }
++};
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+index 049bdcebb..8fe13ae92 100644
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -275,6 +275,7 @@ int llama_server(common_params & params, int argc, char ** argv) {
+     ctx_http.post("/v1/rerank",                ex_wrapper(routes.post_rerank));
+     ctx_http.post("/v1/reranking",             ex_wrapper(routes.post_rerank));
+     ctx_http.post("/tokenize",                 ex_wrapper(routes.post_tokenize));
++    ctx_http.post("/tsumugi/encode",           ex_wrapper(routes.post_tsumugi_encode));
+     ctx_http.post("/detokenize",               ex_wrapper(routes.post_detokenize));
+     ctx_http.post("/apply-template",           ex_wrapper(routes.post_apply_template));
+     // token counting

@@ -1,0 +1,12 @@
+# runtime data — never publish
+profiles/
+logs/
+cache/
+models/*.gguf
+models/*.npz
+!models/tsumugi_gates.npz
+*.bak-*
+__pycache__/
+*.pyc
+.rollback/
+llama.cpp/build-*/
