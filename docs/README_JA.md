@@ -85,3 +85,23 @@ LD_LIBRARY_PATH=/usr/local/cuda/lib64 \
 - **PWA / レスポンシブ**: Coordinator が `/manifest.webmanifest`・`/sw.js`・`/pwa/icon-{192,512}.png`（docs/icon.svg から生成、maskable版含む）を配信し、WebUI の `<head>` に manifest・theme-color・apple-touch-icon・Service Worker 登録を注入します。会話・API は SW でキャッシュしません。紡バーには 640px 以下のコンパクト表示を追加（390×844 で実描画確認済み）。画像添付は WebUI 標準のクリップ／貼り付け／ドラッグ＆ドロップに加え、スマホでは添付ボタンからカメラ撮影・写真選択が可能です（OS標準のファイルピッカー経由）。
 - **アイドルGPU解放＋自動ロード**: Coordinator が最終発話から **既定15分**（環境変数 `TSUMUGI_IDLE_TIMEOUT_SEC` で変更可）で llama-server の systemd ユニットを停止し VRAM を解放します（実測 13,868→324 MiB）。アンロード中に開くと「紡を起こしています…」ページが表示され、初回発話（またはページ表示）で自動的に再ロードして回答します（実測：完全アンロード状態からの発話→回答 7秒 ※ページキャッシュ温時、コールド時は約40秒）。
 - 変更ファイルのバックアップ: `scripts/tsumugi_coord.py.bak-20261228` / `scripts/tsumugi-panel.js.bak-20261228` / `tsumugi.bak-20261228`。
+
+## Gemma 4 31B 対応（v1.2.0〜、2027-01-02 実施分）
+
+- **31B プロファイル追加**：Gemma 4 31B（60層、hidden 5376）でも Pure-L5 が動作するよう、プロファイル（`Daily-31B`）・ゲート・起動環境変数を追加しました。31B は PLE を持たないため splice は 12B と同型に通り、**C++／Python のコード変更はゼロ**です（v1.1.0 のプロファイル機構で全パラメータを賄えました）。token_ids の PLE 再計算経路は 31B では有無で挙動不変を実測しています。
+- **確定パラメータ**：挿入 L5（`l5_inp 6`、`splice_layer 5`。31B の full attention は L5, 11, …, 59 の 5:1 パターンで、最初の full 層が 12B と構造対応）、ゲート post-L42（`gate_inp 43`、候補 {42, 43, 44} は全て dev balanced accuracy 1.0、マージン最大で 43 を採用）、`layer_spec = gemma4-31b:il=5:post_out_scale`、fingerprint `gemma4-31b:14a465017c087e60:6edcca228213`。
+- **使用モデル**：`TrevorJS/gemma-4-31B-it-uncensored-GGUF` の **Q4_K_M**（約18.7GB）。Q8_0 は約32.6GB で V100 32GB に載らないため不採用。mmproj は unsloth 公式 Gemma 4 31B 用 F16。重みは本リポジトリに含めず、無改変ミラーを Hugging Face の kabe0515/tsumugi-gemma4-31b-gguf（https://huggingface.co/kabe0515/tsumugi-gemma4-31b-gguf）で Apache 2.0 の条件で配布しています。
+- **ゲート**：`models/tsumugi_gates_31b.npz`（約5.5MB、post-L42 ゲート／L5 マッチャー）を同梱。tau は 0.0039 と低めですが、受け入れ検証の無関係質問で誤想起は観測されませんでした（再調整は npz の gate_tau 差し替えのみで可能）。
+- **実測性能（Tesla V100-PCIE-32GB、`-ngl 99 -c 16384 -np 1 --reasoning off`）**：decode 約30.2 tok/s、VRAM 増分約24GB。受け入れ検証（復写・QA・記憶の保存と想起・再起動復元・訂正・削除・アイドル解放）は全項目合格し、既存テストの回帰はありませんでした。
+- **起動例**：
+
+```bash
+TSUMUGI_LCPP_MODEL=/path/to/gemma-4-31B-it-uncensored-Q4_K_M.gguf \
+TSUMUGI_LCPP_MMPROJ=/path/to/gemma-4-31b-mmproj-f16.gguf \
+TSUMUGI_LCPP_GATES="$PWD/models/tsumugi_gates_31b.npz" \
+TSUMUGI_LCPP_MODEL_FP=gemma4-31b:14a465017c087e60:6edcca228213 \
+TSUMUGI_LCPP_N_EMBD=5376 \
+TSUMUGI_LCPP_GATE_INP=43 \
+TSUMUGI_LCPP_LAYER_SPEC=gemma4-31b:il=5:post_out_scale \
+./tsumugi start --profile Daily-31B
+```

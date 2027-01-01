@@ -5,6 +5,7 @@
 
 ベースモデルは Gemma 4 12B（TrevorJS による uncensored 版の GGUF 変換、Q8_0）。推論は llama.cpp（CUDA 版）で、記憶の読み書きは llama.cpp 本体に組み込んだ Pure-L5 パッチ（Writer / Reader）が担います。
 v1.1.0 から **Gemma 4 E4B** にも対応しました（後述「Gemma 4 E4B 対応」）。
+v1.2.0 から **Gemma 4 31B** にも対応しました（後述「Gemma 4 31B 対応」）。
 
 > これは研究・個人利用のための実験実装です。完成品ではありません。「既知の制限」を読んでから使ってください。
 
@@ -30,7 +31,7 @@ v1.1.0 から **Gemma 4 E4B** にも対応しました（後述「Gemma 4 E4B �
 
 1. llama.cpp を b11177 相当で用意し、`patch/tsumugi_l5.patch`（14ファイル、+655行）と `patch/webui-harness.patch` を当てて CUDA でビルドします。
 2. モデルの GGUF は本リポジトリには含めていません。原典の Hugging Face リポジトリ **TrevorJS/gemma-4-12B-it-uncensored** から Q8_0 の GGUF（約12.7GB）と、mmproj（Vision 用）を各自で取得してください。同じファイルの無改変ミラー（Apache 2.0）を Hugging Face の **kabe0515/tsumugi-gemma4-12b-gguf**（https://huggingface.co/kabe0515/tsumugi-gemma4-12b-gguf）でも配布しています。
-3. 学習済みゲート重み `tsumugi_gates.npz`（L34 ゲート／L5 マッチャー、約4MB）は、本リポジトリの `models/tsumugi_gates.npz` に同梱しています（これがないと記憶の読み書きが動作しません）。E4B 用のゲート `tsumugi_gates_e4b.npz`（post-L28 ゲート／L5 マッチャー、約2.6MB）も `models/tsumugi_gates_e4b.npz` に同梱しています。
+3. 学習済みゲート重み `tsumugi_gates.npz`（L34 ゲート／L5 マッチャー、約4MB）は、本リポジトリの `models/tsumugi_gates.npz` に同梱しています（これがないと記憶の読み書きが動作しません）。E4B 用のゲート `tsumugi_gates_e4b.npz`（post-L28 ゲート／L5 マッチャー、約2.6MB）も `models/tsumugi_gates_e4b.npz` に同梱しています。31B 用のゲート `tsumugi_gates_31b.npz`（post-L42 ゲート／L5 マッチャー、約5.5MB）も `models/tsumugi_gates_31b.npz` に同梱しています。
 4. `scripts/` の Coordinator を起動し、ブラウザで WebUI を開きます。詳しい手順と受け入れ検証結果は `docs/` を参照してください。
 
 ## Gemma 4 E4B 対応（v1.1.0〜）
@@ -57,12 +58,35 @@ TSUMUGI_LCPP_LAYER_SPEC=gemma4-e4b:il=5:post_out_scale \
 
 > **設計上の注意（token_ids）**：E4B では、記憶ごとに元のトークンID列を DB の `memories.token_ids` 列に保存します。トークンIDは語彙で文章へ可逆変換できるため、「生の記憶文をディスクに置かない」という従来原則とは緊張関係にありますが、PLE 再計算には構造上必須です（記憶一覧 API には含めていません）。12B の既存記憶は `token_ids = NULL` で無影響です。
 
+## Gemma 4 31B 対応（v1.2.0〜）
+
+12B と同じ Pure-L5 機構を、Gemma 4 31B（60層、hidden 5376）でも動作させる対応です。層パラメータはモデルプロファイルとして切り替えます（31B の確定値：挿入 L5＝`l5_inp 6`、ゲート post-L42＝`gate_inp 43`、splice 層＝`5`、`n_embd 5376`）。
+
+- **追加改修は不要でした**：31B は E4B のような per-layer embeddings（PLE）を持たないため、splice は 12B と同型に通りました。v1.1.0 のプロファイル機構のまま、**コード変更なし**（環境変数＋ゲート＋プロファイルの追加のみ）で移植が成立しています。E4B で必要だった token_ids による PLE 再計算は、31B では有無で挙動が変わらないことを実測で確認しました。
+- **量子化は Q4_K_M**：Q8_0 は約32.6GB で Tesla V100 32GB に載らないため、Q4_K_M（約18.7GB）を採用しています。
+- **モデルの入手先**：GGUF は本リポジトリに含めていません。Hugging Face の **kabe0515/tsumugi-gemma4-31b-gguf**（https://huggingface.co/kabe0515/tsumugi-gemma4-31b-gguf）で、TrevorJS 版 Q4_K_M の無改変ミラー（Apache 2.0）と unsloth 公式の mmproj を配布しています。
+- **ゲート**：31B 用に新規学習した `models/tsumugi_gates_31b.npz` を同梱しています（Release v1.2.0 のアセットにも添付）。ゲートの閾値 tau は 0.0039 と低めの値ですが、受け入れ検証の無関係質問では誤想起は観測されませんでした。
+- **実測（Tesla V100 32GB）**：decode 約30.2 tok/s、VRAM 増分約24GB（ctx 16384）。受け入れ検証（復写・QA・記憶の保存と想起・再起動復元・訂正・削除・アイドル時の GPU 解放）は全項目合格しました。
+
+起動はランチャーの環境変数でモデルプロファイルを切り替えます：
+
+```bash
+TSUMUGI_LCPP_MODEL=/path/to/gemma-4-31B-it-uncensored-Q4_K_M.gguf \
+TSUMUGI_LCPP_MMPROJ=/path/to/gemma-4-31b-mmproj-f16.gguf \
+TSUMUGI_LCPP_GATES="$PWD/models/tsumugi_gates_31b.npz" \
+TSUMUGI_LCPP_MODEL_FP=gemma4-31b:14a465017c087e60:6edcca228213 \
+TSUMUGI_LCPP_N_EMBD=5376 \
+TSUMUGI_LCPP_GATE_INP=43 \
+TSUMUGI_LCPP_LAYER_SPEC=gemma4-31b:il=5:post_out_scale \
+./tsumugi start --profile Daily-31B
+```
+
 ## 構成
 
 | 部分 | 役割 |
 |---|---|
 | `patch/tsumugi_l5.patch` | llama.cpp への Pure-L5 組み込み（/tsumugi/encode、Layer-5 Reader 接続、モデルプロファイル切替、E4B の PLE 再計算） |
-| `models/` | 学習済みゲート重み（12B 用 `tsumugi_gates.npz`／E4B 用 `tsumugi_gates_e4b.npz`） |
+| `models/` | 学習済みゲート重み（12B 用 `tsumugi_gates.npz`／E4B 用 `tsumugi_gates_e4b.npz`／31B 用 `tsumugi_gates_31b.npz`） |
 | `scripts/tsumugi_coord.py` | Coordinator：記憶の保存・想起の制御、検索連携、PWA 配信、アイドル時の GPU 解放 |
 | `scripts/tsumugi_store.py` ほか | 記憶ストア、想起、自己記憶（好み）、対話ルーター、検索、深掘り検索 |
 | `scripts/tsumugi-panel.js` | WebUI に記憶パネル・検索トグル等を追加する注入スクリプト |
