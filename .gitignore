@@ -5,6 +5,7 @@ cache/
 models/*.gguf
 models/*.npz
 !models/tsumugi_gates.npz
+!models/tsumugi_gates_e4b.npz
 *.bak-*
 __pycache__/
 *.pyc

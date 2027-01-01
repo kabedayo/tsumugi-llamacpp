@@ -49,8 +49,9 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         self.c = object.__new__(TsumugiCoordinator)
         self.c.slots = SimpleNamespace(active_store=self.store, active_slot_id="test", settings=self.store.settings)
         self.c.policy_epoch = 0
+        self.c.n_embd = 3840
         self.c.pending = {}
-        self.c.llama_encode_l5 = AsyncMock(return_value=(np.ones((2, 3840), np.float16), None))
+        self.c.llama_encode_l5 = AsyncMock(return_value=(np.ones((2, 3840), np.float16), None, None))
         self.c.llama_chat_once = AsyncMock(return_value=json.dumps({"items": [
             proposal(0), proposal(0, "fact"), proposal(1)]}))
 
@@ -86,7 +87,7 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_overflow_and_unverified_display(self):
         arr = np.ones((MAX_WRITE + 1, 3840), np.float16)
-        self.c.llama_encode_l5.return_value = (arr, None)
+        self.c.llama_encode_l5.return_value = (arr, None, None)
         self.assertFalse((await self.finish("紅茶が好き"))["saved_ids"])
         self.assertEqual(MAX_WRITE+1, self.c.llama_encode_l5.await_args.kwargs["max_len"])
         self.c.llama_chat_once.return_value = "友達がいない"

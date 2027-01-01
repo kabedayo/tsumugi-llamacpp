@@ -87,7 +87,10 @@ async def infer(c, prompt, rows, limit=80):
     for i, (m, arr) in enumerate(rows, 1):
         marker = f"<<<TSUMUGI_D{i}>>>"
         lines.append(f"{i} {label(m)}：{marker}")
-        splices.append(dict(marker=marker, n_tokens=len(arr), b64_fp16=TsumugiL5Store.array_to_b64(arr)))
+        _sd = dict(marker=marker, n_tokens=len(arr), b64_fp16=TsumugiL5Store.array_to_b64(arr))
+        if isinstance(m, dict) and m.get("token_ids"):
+            _sd["tokens"] = [int(t) for t in m["token_ids"]]
+        splices.append(_sd)
     return await c.llama_chat_once(
         [dict(role="user", content="\n".join(lines + [prompt]))], splices, max_tokens=limit
     )
@@ -150,7 +153,7 @@ async def rewrite(c, sources, text, action):
             raise ValueError("lost feeling")
     if not sentence or len(sentence) > 160 or "\n" in sentence or "<<<" in sentence:
         raise ValueError("unsafe rewrite")
-    arr = await c.encode_complete(sentence)
+    arr, tokens = await c.encode_complete(sentence)
     if arr is None:
         raise ValueError("truncated")
     if sources[0][0]["kind"] == "episode" and re.search("側|向こう|相手|られ|われ|こっち", text):
@@ -159,16 +162,16 @@ async def rewrite(c, sources, text, action):
             + text
             + "」。記憶1とこの補足で動作をする人と受ける人は一致する？一致なら「はい」、逆なら「いいえ」。一語のみ。"
         )
-        if not (await infer(c, check, [({"status": "active"}, arr)], 6)).startswith("はい"):
+        if not (await infer(c, check, [({"status": "active", "token_ids": tokens}, arr)], 6)).startswith("はい"):
             raise ValueError("role mismatch")
-        return sentence, arr
+        return sentence, arr, tokens
     check = (
         "最後の番号は保存案。それ以前の番号が元の記憶。今回の本人発言に基づき、"
         + action
         + "。本人が今回明言した内容を最優先。訂正した部分以外の重要な内容も保持し、創作・誤りがなければ「はい」、"
         "それ以外は「いいえ」の一語だけ。\n今回の本人発言：" + text
     )
-    verdict = await infer(c, check, sources + [({"status": "active"}, arr)], 6)
+    verdict = await infer(c, check, sources + [({"status": "active", "token_ids": tokens}, arr)], 6)
     if not verdict.startswith(("はい", "いいえ")):
         # Some short splices elicit a copy instead of a verdict. Verify the
         # corrected subject separately and require continuity of the event.
@@ -176,10 +179,10 @@ async def rewrite(c, sources, text, action):
         shared = any(word in sentence for word in re.findall(r"[ァ-ヶー一-龠]{2,}", original))
         if shared:
             check = "記憶1の主語と動作は、本人の訂正「" + text + "」に合っていますか？はい、いいえの一語。"
-            verdict = await infer(c, check, [({"status": "active"}, arr)], 6)
+            verdict = await infer(c, check, [({"status": "active", "token_ids": tokens}, arr)], 6)
     if not verdict.startswith("はい"):
         raise ValueError("unsupported rewrite")
-    return sentence, arr
+    return sentence, arr, tokens
 
 
 async def route(c, text, now, previous, mode, assistant, turn, prov, enabled, epoch, stale):
@@ -237,7 +240,7 @@ async def route(c, text, now, previous, mode, assistant, turn, prov, enabled, ep
         if m["kind"] != "goal" and m["id"] not in previous and not correction:
             continue
         arr = st.load_array(m["id"])
-        if not st.valid_array(m, arr):
+        if not st.valid_array(m, arr, st.n_embd):
             continue
         if m["kind"] == "goal" and not m["plan_day"]:
             await legacy_day(c, m, arr)
@@ -540,7 +543,7 @@ async def route(c, text, now, previous, mode, assistant, turn, prov, enabled, ep
 
     parent = related = None
     status, kind = "active", "goal"
-    sentence, arr = "", None
+    sentence, arr, tokens = "", None, None
     if op in ("new", "add", "think"):
         if op == "think":
             status = "candidate"
@@ -573,7 +576,7 @@ async def route(c, text, now, previous, mode, assistant, turn, prov, enabled, ep
         sentence = re.sub(r"(?:しよう|行こう|にしよう|やろう)?(?:かな|かも)[。？?]*$", "", base)
         sentence = re.sub(r"^(?:今日|明日|やっぱり?|[、 ])+", "", sentence)
         if not sentence or HESITATE.search(sentence):
-            sentence, _ = await rewrite(
+            sentence, _, _ = await rewrite(
                 c, [draft], text, "検討中だった行動だけを確定予定にする。日時と場所は書かない"
             )
         if (
@@ -626,11 +629,12 @@ async def route(c, text, now, previous, mode, assistant, turn, prov, enabled, ep
                 "change": "同じ対象への今の好みだけを書く",
                 "replace": "新たに決まった行動だけを書く。日付は省く",
             }[op]
-            sentence, arr = await rewrite(c, [target], text, instruction)
+            sentence, arr, tokens = await rewrite(c, [target], text, instruction)
     if not sentence and op not in ("keep", "cancel"):
         raise ValueError("empty revision")
     if sentence:
-        arr = arr if arr is not None else await c.encode_complete(sentence)
+        if arr is None:
+            arr, tokens = await c.encode_complete(sentence)
         if arr is None:
             raise ValueError("too long")
         if (
@@ -651,6 +655,7 @@ async def route(c, text, now, previous, mode, assistant, turn, prov, enabled, ep
         entries.append(
             dict(
                 arr=arr,
+                tokens=tokens,
                 digest=digest,
                 kind=kind,
                 tag="一部未定" if "未定の候補：" in sentence else spans.topic_tag(sentence, kind),
@@ -680,10 +685,10 @@ async def route(c, text, now, previous, mode, assistant, turn, prov, enabled, ep
                     digest = st.make_hash(part)
                     if any(m["utterance_hash"] == digest for m, _ in current):
                         continue
-                    tensor = await c.encode_complete(part)
+                    tensor, ttokens = await c.encode_complete(part)
                     if tensor is None:
                         raise ValueError("invalid plan part")
-                    parts.append(dict(entries[0], digest=digest, arr=tensor))
+                    parts.append(dict(entries[0], digest=digest, arr=tensor, tokens=ttokens))
                 if not parts:
                     return result("duplicate", current, READ, mode="plan")
                 entries = parts

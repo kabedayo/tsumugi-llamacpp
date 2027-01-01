@@ -10,9 +10,16 @@ set -euo pipefail
 
 BASE="$(cd "$(dirname "$0")" && pwd)"
 PY="${TSUMUGI_PYTHON:-python3}"
-LLAMA_BIN="${BASE}/llama.cpp/build-tsumugi/bin/llama-server"
-MODEL_GGUF="${BASE}/models/trevorjs-gemma4-12b-q8_0.gguf"
-MMPROJ_GGUF="${BASE}/models/trevorjs-gemma4-12b-mmproj-f16.gguf"
+LLAMA_BIN="${TSUMUGI_LCPP_LLAMA_BIN:-${BASE}/llama.cpp/build-tsumugi/bin/llama-server}"
+MODEL_GGUF="${TSUMUGI_LCPP_MODEL:-${BASE}/models/trevorjs-gemma4-12b-q8_0.gguf}"
+MMPROJ_GGUF="${TSUMUGI_LCPP_MMPROJ:-${BASE}/models/trevorjs-gemma4-12b-mmproj-f16.gguf}"
+GATES_NPZ="${TSUMUGI_LCPP_GATES:-${BASE}/models/tsumugi_gates.npz}"
+MODEL_FP="${TSUMUGI_LCPP_MODEL_FP:-gemma4-12b:e2f0ed5be6953ea5:78ae4c2903d5}"
+N_EMBD="${TSUMUGI_LCPP_N_EMBD:-3840}"
+L5_INP="${TSUMUGI_LCPP_L5_INP:-6}"
+GATE_INP="${TSUMUGI_LCPP_GATE_INP:-35}"
+SPLICE_LAYER="${TSUMUGI_LCPP_SPLICE_LAYER:-5}"
+LAYER_SPEC="${TSUMUGI_LCPP_LAYER_SPEC:-gemma4:il=5:post_out_scale}"
 CUDA_LIB="${TSUMUGI_CUDA_LIB:-/usr/local/cuda/lib64}"
 
 PROFILE="${TSUMUGI_LCPP_PROFILE:-Daily-04}"
@@ -191,7 +198,7 @@ case "${cmd}" in
         echo "$!" > "${LLAMA_PIDFILE}"
       fi
 
-      echo "llama-server (Gemma 4 12B Q8_0 + Vision) を起動中..."
+      echo "llama-server (モデル + Vision) を起動中..."
       notify_desktop "紡（llama.cpp版）" "モデルを読み込んで起動しています…"
       READY=0
       for _ in $(seq 1 180); do
@@ -225,7 +232,17 @@ case "${cmd}" in
           --host 127.0.0.1 \
           --port "${PORT}" \
           --llama-url "${LLAMA_URL}" \
-          --profile "${PROFILE}" >/dev/null 2>&1
+          --profile "${PROFILE}" \
+          --llama-bin "${LLAMA_BIN}" \
+          --model "${MODEL_GGUF}" \
+          --mmproj "${MMPROJ_GGUF}" \
+          --gates-npz "${GATES_NPZ}" \
+          --model-fp "${MODEL_FP}" \
+          --n-embd "${N_EMBD}" \
+          --l5-inp "${L5_INP}" \
+          --gate-inp "${GATE_INP}" \
+          --splice-layer "${SPLICE_LAYER}" \
+          --layer-spec "${LAYER_SPEC}" >/dev/null 2>&1
       else
         CUDA_VISIBLE_DEVICES="" \
         setsid nohup "${PY}" "${BASE}/scripts/tsumugi_coord.py" \
@@ -233,6 +250,16 @@ case "${cmd}" in
           --port "${PORT}" \
           --llama-url "${LLAMA_URL}" \
           --profile "${PROFILE}" \
+          --llama-bin "${LLAMA_BIN}" \
+          --model "${MODEL_GGUF}" \
+          --mmproj "${MMPROJ_GGUF}" \
+          --gates-npz "${GATES_NPZ}" \
+          --model-fp "${MODEL_FP}" \
+          --n-embd "${N_EMBD}" \
+          --l5-inp "${L5_INP}" \
+          --gate-inp "${GATE_INP}" \
+          --splice-layer "${SPLICE_LAYER}" \
+          --layer-spec "${LAYER_SPEC}" \
           >> "${COORD_LOG}" 2>&1 < /dev/null &
         echo "$!" > "${COORD_PIDFILE}"
       fi

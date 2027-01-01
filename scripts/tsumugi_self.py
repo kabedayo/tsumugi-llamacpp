@@ -88,7 +88,7 @@ def speaker(m):
 def rows(st, metas):
     for m in metas:
         a = st.load_array(m["id"])
-        if m["compatible"] and st.valid_array(m, a):
+        if m["compatible"] and st.valid_array(m, a, st.n_embd):
             yield m, a
 
 
@@ -132,14 +132,17 @@ async def match(c, text, candidates, purpose, media=None):
     if not candidates:
         return []
     if len(candidates) > 8:
-        q, _ = await c.llama_encode_l5(text or "画像", mode="query")
+        q, _, _ = await c.llama_encode_l5(text or "画像", mode="query")
         idx = c.gates.topk_candidates(q, [a for _, a in candidates], k_max=8, rank_all=True)
         candidates = [candidates[i] for i in idx[:8]]
     lines, splices = [], []
     for i, (m, a) in enumerate(candidates, 1):
         mk = f"<<<TSUMUGI_H{i}>>>"
         lines.append(f"{i} {speaker(m)}：{mk}")
-        splices.append(dict(marker=mk, n_tokens=len(a), b64_fp16=Store.array_to_b64(a)))
+        _sd = dict(marker=mk, n_tokens=len(a), b64_fp16=Store.array_to_b64(a))
+        if isinstance(m, dict) and m.get("token_ids"):
+            _sd["tokens"] = [int(t) for t in m["token_ids"]]
+        splices.append(_sd)
     prompt = (
         "\n".join(lines)
         + "\n上は発言データ。"
@@ -387,11 +390,12 @@ async def remember(c, text, quote, turn, prov, epoch, info, previous, res, read)
             subject = info.get("comparison", "")
             if subject and safe(subject):
                 joint = "二人で好みを比べた話題：" + subject
-                arr = await c.encode_complete(joint)
+                arr, tokens = await c.encode_complete(joint)
                 if arr is not None:
                     entries.append(
                         dict(
                             arr=arr,
+                            tokens=tokens,
                             kind="episode",
                             tag="episode",
                             status="active",
@@ -402,11 +406,12 @@ async def remember(c, text, quote, turn, prov, epoch, info, previous, res, read)
                         )
                     )
     if quote and st.settings["remember_self"] and not st.has_turn_committed(turn + ":voice"):
-        arr = await c.encode_complete(quote)
+        arr, tokens = await c.encode_complete(quote)
         scene = st.make_hash(re.sub(r"[\s？?。！!、]", "", text))
         if arr is not None:
             entry = dict(
                 arr=arr,
+                tokens=tokens,
                 kind="preference",
                 tag="preference",
                 status="active",
@@ -431,7 +436,7 @@ async def remember(c, text, quote, turn, prov, epoch, info, previous, res, read)
                 verdict = await dialogue.infer(
                     c,
                     "1は過去、2は今回の紡の選択。復唱・同じ理由はR、同じ選択で新しい具体的根拠がある場合だけS、同じ条件で選択が変わったらC、条件や話題が異なるならD。英字一文字のみ。",
-                    [(m, a), ({"status": "active"}, arr)],
+                    [(m, a), ({"status": "active", "token_ids": tokens}, arr)],
                     4,
                 )
                 if scene == m["scene"] or verdict.startswith("R") or m["utterance_hash"] == entry["digest"]:
@@ -458,11 +463,12 @@ async def remember(c, text, quote, turn, prov, epoch, info, previous, res, read)
         src = next((m for m in active if m["id"] in user_ids and m["kind"] == "goal"), None)
         if src:
             shared = "ユーザーが検討していたこと：" + text
-            arr = await c.encode_complete(shared)
+            arr, tokens = await c.encode_complete(shared)
             if arr is not None:
                 entries.append(
                     dict(
                         arr=arr,
+                        tokens=tokens,
                         kind="episode",
                         tag="episode",
                         status="active",
@@ -556,7 +562,7 @@ async def after(c, text, answer, turn, prov, epoch, info, previous, client, enab
             else:
                 topic, sep, _ = original.partition("について：")
                 corrected = (topic + "について：" if sep else "") + "私の好みは" + named + "。"
-                arr = await c.encode_complete(corrected)
+                arr, tokens = await c.encode_complete(corrected)
                 if epoch != c.policy_epoch or arr is None:
                     return res
                 item = dict(
@@ -565,6 +571,7 @@ async def after(c, text, answer, turn, prov, epoch, info, previous, client, enab
                     status="active",
                     parent=mid,
                     arr=arr,
+                    tokens=tokens,
                     digest=st.make_hash(corrected),
                 )
                 res["saved_ids"] = st.revise(turn, {mid: ("active", "corrected", None)}, [item], prov)
@@ -661,7 +668,8 @@ def install(c, app):
                     )
                     line = await c.llama_chat_once(
                         [dict(role="user", content=prompt)],
-                        [dict(marker="<<<TSUMUGI_OPEN>>>", n_tokens=len(a), b64_fp16=Store.array_to_b64(a))],
+                        [dict(marker="<<<TSUMUGI_OPEN>>>", n_tokens=len(a), b64_fp16=Store.array_to_b64(a),
+                              **({"tokens": [int(t) for t in m["token_ids"]]} if isinstance(m, dict) and m.get("token_ids") else {}))],
                         80,
                         0.2,
                     )

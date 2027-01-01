@@ -83,7 +83,7 @@ class StoreAndRetrieval(unittest.IsolatedAsyncioTestCase):
     async def test_gates_and_choice(self):
         c = object.__new__(TsumugiCoordinator)
         c.slots = SimpleNamespace(active_store=self.store)
-        c.llama_encode_l5 = AsyncMock(return_value=(self.arr, None))
+        c.llama_encode_l5 = AsyncMock(return_value=(self.arr, None, None))
         c.llama_chat_once = AsyncMock(return_value="はい")
         c.gates = SimpleNamespace(tau=.9, topk_candidates=lambda q, a, k_max, **kw: list(range(len(a))))
         for i, t in enumerate([NIGHT, PREV, "2026-12-28T11:00:00+09:00"]):

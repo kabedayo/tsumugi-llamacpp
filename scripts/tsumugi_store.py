@@ -41,6 +41,16 @@ STATUS_LABELS_JA = {
 }
 
 
+def _parse_token_ids(raw):
+    if not raw:
+        return None
+    try:
+        v = json.loads(raw)
+        return [int(t) for t in v] if isinstance(v, list) else None
+    except (ValueError, TypeError):
+        return None
+
+
 class TsumugiL5Store:
     MAX_TOKENS = 128
 
@@ -52,6 +62,7 @@ class TsumugiL5Store:
         layer_spec: str = "gemma4:il=5:post_out_scale",
         writer_fmt: str = "llama_cpp_b11177_fp16_v1",
         pdir: Optional[Path] = None,
+        n_embd: int = 3840,
     ):
         safe = "".join(c for c in profile if c.isalnum() or c in ("-", "_")) or "personal"
         self.profile = safe
@@ -59,6 +70,7 @@ class TsumugiL5Store:
         self.gguf_quant = gguf_quant
         self.layer_spec = layer_spec
         self.writer_fmt = writer_fmt
+        self.n_embd = int(n_embd)
 
         self.pdir = Path(pdir) if pdir is not None else (BASE_DIR / "profiles" / safe)
         self.tensor_dir = self.pdir / "mem_store"
@@ -106,6 +118,11 @@ class TsumugiL5Store:
                 )
                 """
             )
+            _mcols = [r[1] for r in c.execute("PRAGMA table_info(memories)").fetchall()]
+            if "token_ids" not in _mcols:
+                # TSUMUGI-PLE: original token ids per memory (needed to recompute
+                # per-layer embedding inputs on PLE models such as Gemma 4 E4B).
+                c.execute("ALTER TABLE memories ADD COLUMN token_ids TEXT")
             # Existing rows keep their original user attribution. No prose index.
             c.executescript("""
                 CREATE TABLE IF NOT EXISTS voices (
@@ -220,8 +237,8 @@ class TsumugiL5Store:
             self.model_fingerprint, self.gguf_quant, self.layer_spec, self.writer_fmt)
 
     @staticmethod
-    def valid_array(meta, arr):
-        return (arr is not None and arr.dtype == np.float16 and arr.shape == (meta["n_tokens"], 3840)
+    def valid_array(meta, arr, n_embd: int = 3840):
+        return (arr is not None and arr.dtype == np.float16 and arr.shape == (meta["n_tokens"], n_embd)
                 and 0 < len(arr) <= TsumugiL5Store.MAX_TOKENS and np.isfinite(arr).all())
 
     def has_active_hash(self, uhash: str) -> Optional[str]:
@@ -284,6 +301,7 @@ class TsumugiL5Store:
         old_status: str = "superseded",
         spoken_at: Optional[str] = None,
         conversation: Optional[str] = None,
+        token_ids: Optional[List[int]] = None,
     ) -> Tuple[str, bool]:
         if turn_id and self.has_turn_committed(turn_id):
             return "", False
@@ -314,12 +332,13 @@ class TsumugiL5Store:
                 """
                 INSERT INTO memories
                   (id, created_at, updated_at, kind, topic_tag, status, utterance_hash, supersedes_id,
-                   model_fingerprint, gguf_quant, layer_spec, writer_fmt, n_tokens)
-                VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)
+                   model_fingerprint, gguf_quant, layer_spec, writer_fmt, n_tokens, token_ids)
+                VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     mem_id, now, now, kind, topic_tag[:32], utterance_hash, supersedes_id,
                     self.model_fingerprint, self.gguf_quant, self.layer_spec, self.writer_fmt, int(arr_fp16.shape[0]),
+                    json.dumps([int(t) for t in token_ids]) if token_ids else None,
                 ),
             )
             c.execute("INSERT INTO utterances VALUES (?, ?, ?, ?)",
@@ -367,13 +386,18 @@ class TsumugiL5Store:
             d["kind_label"] = KIND_LABELS_JA.get(d["kind"], d["kind"])
             d["status_label"] = STATUS_LABELS_JA.get(d["status"], d["status"])
             d["compatible"] = self.compatible(d)
+            d["token_ids"] = _parse_token_ids(d.get("token_ids"))
             out.append(d)
         return out
 
     def get_memory(self, mem_id: str) -> Optional[dict]:
         with self._conn() as c:
             r = c.execute("SELECT * FROM memories WHERE id=?", (mem_id,)).fetchone()
-            return dict(r) if r else None
+            if not r:
+                return None
+            d = dict(r)
+            d["token_ids"] = _parse_token_ids(d.get("token_ids"))
+            return d
 
     def get_active_items(self, kinds: Optional[List[str]] = None) -> List[Tuple[dict, np.ndarray]]:
         rows = self.list_memories(include_inactive=False)
@@ -384,7 +408,7 @@ class TsumugiL5Store:
             if kinds is not None and r["kind"] not in kinds:
                 continue
             arr = self.load_array(r["id"])
-            if r["compatible"] and self.valid_array(r, arr):
+            if r["compatible"] and self.valid_array(r, arr, self.n_embd):
                 out.append((r, arr))
         return out
 
@@ -413,7 +437,7 @@ class TsumugiL5Store:
                 for entry in entries:
                     mid = entry.get("id") or uuid.uuid4().hex[:12]
                     arr = entry["arr"]
-                    if not self.valid_array({"n_tokens": len(arr)}, arr):
+                    if not self.valid_array({"n_tokens": len(arr)}, arr, self.n_embd):
                         raise ValueError("invalid tensor")
                     staged.append(mid)
                     self._save_arr_atomic(mid, arr)
@@ -446,7 +470,10 @@ class TsumugiL5Store:
                         ).fetchone()
                         spoken, chat, first = prior or (None, None, now)
                     c.execute(
-                        """INSERT INTO memories VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        """INSERT INTO memories
+                           (id, created_at, updated_at, kind, topic_tag, status, utterance_hash, supersedes_id,
+                            model_fingerprint, gguf_quant, layer_spec, writer_fmt, n_tokens, token_ids)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             mid,
                             now,
@@ -461,6 +488,7 @@ class TsumugiL5Store:
                             self.layer_spec,
                             self.writer_fmt,
                             len(entry["arr"]),
+                            json.dumps([int(t) for t in entry["tokens"]]) if entry.get("tokens") else None,
                         ),
                     )
                     c.execute("INSERT INTO utterances VALUES (?,?,?,?)", (mid, spoken, chat, first))
@@ -596,6 +624,7 @@ class TsumugiSlotManager:
         gguf_quant: str = "Q8_0",
         layer_spec: str = "gemma4:il=5:post_out_scale",
         writer_fmt: str = "llama_cpp_b11177_fp16_v1",
+        n_embd: int = 3840,
     ):
         safe = "".join(c for c in base_profile if c.isalnum() or c in ("-", "_")) or "personal"
         self.base_profile = safe
@@ -603,6 +632,7 @@ class TsumugiSlotManager:
         self.gguf_quant = gguf_quant
         self.layer_spec = layer_spec
         self.writer_fmt = writer_fmt
+        self.n_embd = int(n_embd)
 
         self.main_dir = BASE_DIR / "profiles" / safe
         self.slots_root = BASE_DIR / "profiles" / f"{safe}_slots"
@@ -664,6 +694,7 @@ class TsumugiSlotManager:
             layer_spec=self.layer_spec,
             writer_fmt=self.writer_fmt,
             pdir=pdir,
+            n_embd=self.n_embd,
         )
         self._stores[slot_id] = st
         return st

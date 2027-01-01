@@ -29,7 +29,7 @@
 - **ベース `llama.cpp`**: `ggml-org/llama.cpp` `b11177` (`1ab7e5ad2`)
   - ブランチ `baseline-b11177`: 無改造のロールバック用ベースライン（ビルド済み: `llama.cpp/build-baseline/bin/llama-server`）
   - ブランチ `tsumugi-l5`: 紡 Pure-L5 移植ブランチ（ビルド済み: `llama.cpp/build-tsumugi/bin/llama-server`）
-  - 差分パッチ: `~/tsumugi-llamacpp/docs/tsumugi_l5.patch`（13ファイル、+507行）
+  - 差分パッチ: `~/tsumugi-llamacpp/docs/tsumugi_l5.patch`（14ファイル、+655行）
 - **C++ 計算グラフ内部での実装（PyTorch 12B 不使用）**:
   - **Pure-L5 Writer (`POST /tsumugi/encode`)**: Gemma 4 の Layer 5 出力（`t_layer_inp[6]`、`out_scale` 適用後）を fp16 数値テンソル `[T, 3840]` として抽出。クエリ時は Layer 34 出力（`t_layer_inp[35]`）の平均＋末尾ベクトルも同時抽出。
   - **Pure-L5 Reader（`src/models/gemma4.cpp` `il == 5`）**: GGML CUDA 計算グラフ内で `cur = ggml_add(ctx0, ggml_mul(ctx0, cur, inp_tsumugi->keep), inp_tsumugi->data)` を実行し、指定トークン位置の Layer 5 活性を数値記憶テンソルで直接置換。画像トークン（`ubatch->token == nullptr`）は上書きしない安全ガード付きで、`libmtmd` 画像処理と同一リクエスト内で共存。
